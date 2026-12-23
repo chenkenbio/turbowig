@@ -5,6 +5,36 @@ a fork of [pyBigWig 0.3.24](https://pypi.org/project/pyBigWig/0.3.24/)
 with a separate Python import. Install both packages in one environment and
 switch a training script with `import turbowig as pyBigWig`.
 
+## PyTorch DataLoader performance
+
+Across 60 matched workloads, TurboWig's median speedup was **1.09× over
+pybigtools** and **2.50× over FigWig**. TurboWig led pybigtools in 42 cases
+and FigWig in 58. The largest median gain over pybigtools came from reading
+phyloP447way in the training process. On H3K4me1 with worker processes,
+the two readers were effectively tied.
+
+| BigWig track | `num_workers` | Cases | vs. pybigtools | vs. FigWig |
+|---|---:|---:|---:|---:|
+| phyloP447way | 0 | 9 | 1.81× | 10.78× |
+| phyloP447way | >0 | 21 | 1.10× | 6.46× |
+| H3K4me1 | 0 | 9 | 1.11× | 2.44× |
+| H3K4me1 | >0 | 21 | 1.00× | 1.28× |
+
+With 8 workers and batches of 128 random 10 kb phyloP windows,
+TurboWig delivered **26,489 windows/s**, pybigtools 13,646 and FigWig 9,896.
+With the same worker count and batches of four 1 Mb H3K4me1 windows,
+FigWig led at 634 windows/s versus 605 for TurboWig and 397 for pybigtools.
+
+We tested 100 bp to 1 Mb windows (±5%), batch sizes of 4, 32 and 128, and
+0, 1, 4, 8, 16 or 32 workers. For each matched case we divided TurboWig's
+windows/s by the other reader's windows/s, then took the median across cases.
+All readers used the original BigWigs with a warm filesystem cache. We timed
+CPU batch preparation and delivery, excluding GPU transfers and model execution.
+
+[All 60 comparisons and methods](benchmarks/README.md) ·
+[Per-pass timings](benchmarks/dataloader.tsv) ·
+[Run the benchmark](#benchmark-a-training-workload)
+
 ## Installation
 
 Building from the repository requires CPython 3.10 or later, a C compiler,
@@ -113,12 +143,13 @@ nominal length, then reports medians over three passes after a warm-up.
 Each dataset item is a whole batch, so readers with a batch API can use it.
 
 ```sh
-python benchmarks/dataloader.py track.bw --length 1000 --batch-size 32 --num-workers 0
-python benchmarks/dataloader.py track.bw --length 1000 --batch-size 32 --num-workers 8 --compare pybigtools
+python benchmarks/dataloader.py track.bw --length 1000 --batch-size 32 --num-workers 0 --compare pybigtools figwig
+python benchmarks/dataloader.py track.bw --length 1000 --batch-size 32 --num-workers 8 --compare pybigtools figwig
 python benchmarks/dataloader.py track.bw --length 1000000 --batch-size 4 --batches 32
 ```
 
-Install optional readers before listing them in `--compare`. The benchmark
+Install optional readers before listing them in `--compare`. The first two
+commands use `pybigtools`, `figwig` and `isal`. The benchmark
 retains one pass of outputs for verification. For the last example, allow
 at least 540 MB for the signal arrays and sufficient shared memory when
 using worker processes. CPU timings end at batch delivery. Model execution

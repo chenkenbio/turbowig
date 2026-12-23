@@ -60,6 +60,43 @@ float32 data. It stays valid after closing the file. Uncovered positions are
 NaN, and measured zeros remain zero. A completely empty file with no data
 index returns an empty array. Omitting `numpy=True` returns a Python list.
 
+## Fetch oriented windows
+
+The optional `turbowig.fetch` module works with open BigWig handles. For a
+single track, specify `reverse` explicitly. For a pair, pass the plus track
+first and specify `strand` as `"+"` or `"-"`.
+
+```python
+import turbowig
+from turbowig.fetch import fetch_stranded, fetch_unstranded
+
+with turbowig.open("signal.bw") as bw:
+    signal = fetch_unstranded(bw, "chr1", 100, 1100, reverse=False)
+
+with turbowig.open("plus.bw") as plus, turbowig.open("minus.bw") as minus:
+    sense = fetch_stranded(plus, minus, "chr1", 100, 1100, strand="+")
+    sense, antisense = fetch_stranded(
+        plus, minus, "chr1", 100, 1100, strand="-", both_strands=True
+    )
+```
+
+By default, `fetch_stranded` reads only the requested strand. With
+`both_strands=True`, the requested chromosome must have the same length
+in both files. The function returns a `(sense, antisense)` tuple with both
+arrays in the requested strand's 5′ to 3′ order. Reversal preserves the
+sign of each value.
+
+| `strand` | Sense | Antisense |
+|---|---|---|
+| `"+"` | Plus, genomic order | Minus, genomic order |
+| `"-"` | Minus, reversed | Plus, reversed |
+
+Each output is a contiguous `float32` NumPy array of length `end - start`,
+ready for `torch.from_numpy`. Gaps within the chromosome (including an
+empty track) and padding beyond either chromosome end both default to NaN.
+Use `nan_to_num=0` to fill gaps with zero and `pad_value` to set padding
+independently. Reversal includes the padding.
+
 ## PyTorch DataLoader
 
 Open a file lazily inside each worker and reuse it. The example pads each

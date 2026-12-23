@@ -221,7 +221,12 @@ PyObject* pyBwOpen(PyObject *self, PyObject *pyFname) {
     pyBigWigFile_t *pybw;
     bigWigFile_t *bw = NULL;
 
-    if(!PyArg_ParseTuple(pyFname, "s|s", &fname, &mode)) goto error;
+    Py_ssize_t cacheBytes = 32 << 20;
+    if(!PyArg_ParseTuple(pyFname, "s|sn", &fname, &mode, &cacheBytes)) return NULL;
+    if(cacheBytes < 0) {
+        PyErr_SetString(PyExc_ValueError, "cache_bytes must be nonnegative");
+        return NULL;
+    }
 
     //Open the local/remote file
     if(strchr(mode, 'w') != NULL || bwIsBigWig(fname, NULL)) {
@@ -242,6 +247,7 @@ PyObject* pyBwOpen(PyObject *self, PyObject *pyFname) {
         fprintf(stderr, "[pyBwOpen] PyObject_New() returned NULL (out of memory?)!\n");
         goto error;
     }
+    bw->cacheBytes = (size_t)cacheBytes;
     pybw->bw = bw;
     pybw->lastTid = -1;
     pybw->lastType = -1;
@@ -407,6 +413,10 @@ static PyObject *pyBwGetStats(pyBigWigFile_t *self, PyObject *args, PyObject *kw
     }
 
     //Check inputs, reset to defaults if nothing was input
+    if(nBins < 0) {
+        PyErr_SetString(PyExc_ValueError, "nBins must be nonnegative");
+        return NULL;
+    }
     if(!nBins) nBins = 1; //For some reason, not specifying this overrides the default!
     if(!type) type = "mean";
     tid = bwGetTid(bw, chrom);
@@ -545,6 +555,11 @@ static PyObject *pyBwGetValues(pyBigWigFile_t *self, PyObject *args) {
         return NULL;
     }
 
+    if(bw->isWrite) {
+        PyErr_SetString(PyExc_RuntimeError, "Cannot read values in write mode");
+        return NULL;
+    }
+
     if(bw->type == 1) {
         PyErr_SetString(PyExc_RuntimeError, "bigBed files have no values! Use 'entries' instead.");
         return NULL;
@@ -609,42 +624,37 @@ static PyObject *pyBwGetValues(pyBigWigFile_t *self, PyObject *args) {
         return NULL;
     }
 
-    if(!hasEntries(self->bw)) {
 #ifdef WITHNUMPY
-        if(outputNumpy == Py_True) {
-            return PyArray_SimpleNew(0, NULL, NPY_FLOAT);
-        } else {
-#endif
-            return PyList_New(0);
-#ifdef WITHNUMPY
+    if(outputNumpy == Py_True) {
+        npy_intp len = hasEntries(bw) ? end - start : 0;
+        ret = PyArray_SimpleNew(1, &len, NPY_FLOAT);
+        if(!ret) return NULL;
+        if(len && bwGetValuesInto(bw, chrom, start, end, PyArray_DATA((PyArrayObject *)ret))) {
+            Py_DECREF(ret);
+            PyErr_SetString(PyExc_RuntimeError, "An error occurred while fetching values!");
+            return NULL;
         }
-#endif
+        return ret;
     }
-
-    o = bwGetValues(self->bw, chrom, start, end, 1);
+#endif
+    if(!hasEntries(bw)) return PyList_New(0);
+    o = bwGetValues(bw, chrom, start, end, 1);
     if(!o) {
         PyErr_SetString(PyExc_RuntimeError, "An error occurred while fetching values!");
         return NULL;
     }
-
-#ifdef WITHNUMPY
-    if(outputNumpy == Py_True) {
-        npy_intp len = end - start;
-        ret = PyArray_SimpleNewFromData(1, &len, NPY_FLOAT, (void *) o->value);
-        //This will break if numpy ever stops using malloc!
-        PyArray_ENABLEFLAGS((PyArrayObject*) ret, NPY_ARRAY_OWNDATA);
-        free(o->start);
-        free(o->end);
-        free(o);
-    } else {
-#endif
-        ret = PyList_New(end-start);
-        for(i=0; i<(int) o->l; i++) PyList_SetItem(ret, i, PyFloat_FromDouble(o->value[i]));
-        bwDestroyOverlappingIntervals(o);
-#ifdef WITHNUMPY
+    ret = PyList_New(o->l);
+    if(ret) {
+        for(i=0; i<(int)o->l; i++) {
+            PyObject *value = PyFloat_FromDouble(o->value[i]);
+            if(!value) {
+                Py_CLEAR(ret);
+                break;
+            }
+            PyList_SET_ITEM(ret, i, value);
+        }
     }
-#endif
-
+    bwDestroyOverlappingIntervals(o);
     return ret;
 }
 
@@ -1912,7 +1922,7 @@ static PyObject *pyIsBigBed(pyBigWigFile_t *self, PyObject *args) {
 **************************************************************/
 
 #if PY_MAJOR_VERSION >= 3
-PyMODINIT_FUNC PyInit_pyBigWig(void) {
+PyMODINIT_FUNC PyInit__native(void) {
 #else
 PyMODINIT_FUNC initpyBigWig(void) {
 #endif
@@ -1947,7 +1957,7 @@ PyMODINIT_FUNC initpyBigWig(void) {
 #else
     PyModule_AddIntConstant(res, "remote", 1);
 #endif
-    PyModule_AddStringConstant(res, "__version__", pyBigWigVersion);
+    PyModule_AddStringConstant(res, "upstream_version", pyBigWigVersion);
 
 #if PY_MAJOR_VERSION >= 3
     return res;

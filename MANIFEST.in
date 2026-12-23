@@ -1,0 +1,3 @@
+recursive-include vendor *.c *.h LICENSE LICENSE.txt
+recursive-include tests *.py
+include benchmarks/dataloader.py

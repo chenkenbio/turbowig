@@ -292,6 +292,7 @@ void bwClose(bigWigFile_t *fp) {
         fprintf(stderr, "[bwClose] There was an error while finishing writing a bigWig file! The output is likely truncated.\n");
     }
     if(fp->URL) urlClose(fp->URL);
+    bwFreeBlockCache(fp);
     if(fp->hdr) bwHdrDestroy(fp->hdr);
     if(fp->cl) destroyChromList(fp->cl);
     if(fp->idx) bwDestroyIndex(fp->idx);

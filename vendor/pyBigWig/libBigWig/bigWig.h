@@ -215,6 +215,8 @@ typedef struct {
     bwWriteBuffer_t *writeBuffer; /**<The buffer used for writing.*/
     int isWrite; /**<0: Opened for reading, 1: Opened for writing.*/
     int type; /**<0: bigWig, 1: bigBed.*/
+    struct bwBlockCache *blockCache; /* Private to this open file. */
+    size_t cacheBytes; /* Maximum reusable decompressed payload per handle. */
 } bigWigFile_t;
 
 /*!
@@ -446,6 +448,7 @@ void bwIteratorDestroy(bwOverlapIterator_t *iter);
  * @see bwGetOverlappingIntervals
  */
 bwOverlappingIntervals_t *bwGetValues(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end, int includeNA);
+int bwGetValuesInto(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end, float *dest);
 
 /*!
  * @brief Determines per-interval bigWig statistics

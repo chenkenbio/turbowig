@@ -37,23 +37,7 @@ static void pyBwDealloc(pyBigWigFile_t *pybw);
 //The function types aren't actually correct...
 static PyMethodDef bwMethods[] = {
     {"open", (PyCFunction)pyBwOpen, METH_VARARGS,
-"Open a bigWig or bigBed file. For remote files, give a URL starting with HTTP,\n\
-FTP, or HTTPS.\n\
-\n\
-Optional arguments:\n\
-    mode: An optional mode. The default is 'r', which opens a file for reading.\n\
-          If you specify a mode containing 'w' then you'll instead open a file\n\
-          for writing. Note that you then need to add an appropriate header\n\
-          before use. For bigBed files, only reading is supported.\n\
-\n\
-Returns:\n\
-   A bigWigFile object on success, otherwise None.\n\
-\n\
-Arguments:\n\
-    file: The name of a bigWig file.\n\
-\n\
->>> import pyBigWig\n\
->>> bw = pyBigWig.open(\"some_file.bw\")\n"},
+"Open a local bigWig or bigBed file."},
     {NULL, NULL, 0, NULL}
 };
 
@@ -396,7 +380,7 @@ struct pyBigWigmodule_state {
 
 static PyModuleDef pyBigWigmodule = {
     PyModuleDef_HEAD_INIT,
-    "pyBigWig",
+    "turbowig._native",
     "A python module for bigWig file access",
     -1,
     bwMethods,
@@ -412,7 +396,7 @@ static PyTypeObject bigWigFile = {
     PyObject_HEAD_INIT(NULL)
     0,              /*ob_size*/
 #endif
-    "pyBigWig.bigWigFile",     /*tp_name*/
+    "turbowig.pyBigWig",     /*tp_name*/
     sizeof(pyBigWigFile_t),      /*tp_basicsize*/
     0,                         /*tp_itemsize*/
     (destructor)pyBwDealloc,     /*tp_dealloc*/

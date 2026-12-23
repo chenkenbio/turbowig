@@ -13,6 +13,7 @@
  * @return 0 on success and -1 on error.
  */
 int bwSetPos(bigWigFile_t *fp, size_t pos);
+void bwFreeBlockCache(bigWigFile_t *fp);
 
 /*!
  * @brief A local/remote version of `fread`.

@@ -5,6 +5,65 @@
 #include <string.h>
 #include <zlib.h>
 #include <errno.h>
+#include <libdeflate.h>
+
+// Cache native uncompressed blocks, never dense chromosome arrays.
+// When the budget is too small, one scratch block is used without reuse.
+typedef struct {
+    uint64_t offset;
+    size_t size;
+    void *data;
+} bwSlot;
+
+struct bwBlockCache {
+    struct libdeflate_decompressor *decoder;
+    size_t count;
+    bwSlot slots[];
+};
+
+void bwFreeBlockCache(bigWigFile_t *fp) {
+    struct bwBlockCache *cache = fp->blockCache;
+    if(!cache) return;
+    for(size_t i = 0; i < cache->count; i++) free(cache->slots[i].data);
+    libdeflate_free_decompressor(cache->decoder);
+    free(cache);
+    fp->blockCache = NULL;
+}
+
+static bwSlot *readBlock(bigWigFile_t *fp, uint64_t offset, size_t bytes) {
+    size_t capacity = fp->hdr->bufSize;
+    struct bwBlockCache *cache = fp->blockCache;
+    if(!cache) {
+        size_t count = fp->cacheBytes / capacity;
+        if(count > 1021) count = 1021;
+        if(!count) count = 1;
+        cache = calloc(1, sizeof(*cache) + count * sizeof(bwSlot));
+        if(!cache) return NULL;
+        cache->count = count;
+        cache->decoder = libdeflate_alloc_decompressor();
+        if(!cache->decoder) {
+            free(cache);
+            return NULL;
+        }
+        fp->blockCache = cache;
+    }
+    bwSlot *slot = &cache->slots[offset % cache->count];
+    if(fp->cacheBytes >= capacity && slot->size && slot->offset == offset) return slot;
+    if(!slot->data) slot->data = malloc(capacity);
+    if(!slot->data || bwSetPos(fp, offset)) return NULL;
+    void *input = malloc(bytes);
+    if(!input) return NULL;
+    size_t actual = 0;
+    slot->size = 0;
+    int ok = bwRead(input, bytes, 1, fp) == 1 &&
+             libdeflate_zlib_decompress(cache->decoder, input, bytes,
+                                        slot->data, capacity, &actual) == LIBDEFLATE_SUCCESS;
+    free(input);
+    if(!ok || actual < 24) return NULL;
+    slot->offset = offset;
+    slot->size = actual;
+    return slot;
+}
 
 static uint32_t roundup(uint32_t v) {
     v--;
@@ -342,25 +401,24 @@ void bbDestroyOverlappingEntries(bbOverlappingEntries_t *o) {
     free(o);
 }
 
-//Returns NULL on error, in which case o has been free()d
+// The caller owns o even on allocation failure.
 static bwOverlappingIntervals_t *pushIntervals(bwOverlappingIntervals_t *o, uint32_t start, uint32_t end, float value) {
     if(o->l+1 >= o->m) {
         o->m = roundup(o->l+1);
-        o->start = realloc(o->start, o->m * sizeof(uint32_t));
-        if(!o->start) goto error;
-        o->end = realloc(o->end, o->m * sizeof(uint32_t));
-        if(!o->end) goto error;
-        o->value = realloc(o->value, o->m * sizeof(float));
-        if(!o->value) goto error;
+        void *p = realloc(o->start, o->m * sizeof(uint32_t));
+        if(!p) return NULL;
+        o->start = p;
+        p = realloc(o->end, o->m * sizeof(uint32_t));
+        if(!p) return NULL;
+        o->end = p;
+        p = realloc(o->value, o->m * sizeof(float));
+        if(!p) return NULL;
+        o->value = p;
     }
     o->start[o->l] = start;
     o->end[o->l] = end;
     o->value[o->l++] = value;
     return o;
-
-error:
-    bwDestroyOverlappingIntervals(o);
-    return NULL;
 }
 
 static bbOverlappingEntries_t *pushBBIntervals(bbOverlappingEntries_t *o, uint32_t start, uint32_t end, char *str, int withString) {
@@ -387,56 +445,60 @@ error:
 }
 
 //Returns NULL on error
-bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOverlapBlock_t *o, uint32_t tid, uint32_t ostart, uint32_t oend) {
+static bwOverlappingIntervals_t *readOverlaps(bigWigFile_t *fp, bwOverlapBlock_t *o, uint32_t tid, uint32_t ostart, uint32_t oend, int dense, float *dest) {
     uint64_t i;
     uint16_t j;
-    int compressed = 0, rv;
-    uLongf sz = fp->hdr->bufSize, tmp;
-    void *buf = NULL, *compBuf = NULL;
+    void *raw = NULL;
     uint32_t start = 0, end , *p;
     float value;
     bwDataHeader_t hdr;
     bwOverlappingIntervals_t *output = calloc(1, sizeof(bwOverlappingIntervals_t));
 
     if(!output) goto error;
+    if(dense) {
+        output->l = oend - ostart;
+        output->value = dest ? dest : malloc(output->l * sizeof(float));
+        if(!output->value) goto error;
+        for(i = 0; i < output->l; i++) output->value[i] = NAN;
+    }
 
     if(!o) return output;
     if(!o->n) return output;
 
-    if(sz) {
-        compressed = 1;
-        buf = malloc(sz);
-    }
-    sz = 0; //This is now the size of the compressed buffer
-
     for(i=0; i<o->n; i++) {
-        if(bwSetPos(fp, o->offset[i])) goto error;
-
-        if(sz < o->size[i]) {
-            compBuf = realloc(compBuf, o->size[i]);
-            sz = o->size[i];
-        }
-        if(!compBuf) goto error;
-
-        if(bwRead(compBuf, o->size[i], 1, fp) != 1) goto error;
-        if(compressed) {
-            tmp = fp->hdr->bufSize; //This gets over-written by uncompress
-            rv = uncompress(buf, (uLongf *) &tmp, compBuf, o->size[i]);
-            if(rv != Z_OK) goto error;
+        void *buf;
+        size_t size = o->size[i];
+        if(fp->hdr->bufSize) {
+            bwSlot *slot = readBlock(fp, o->offset[i], size);
+            if(!slot) goto error;
+            buf = slot->data;
+            size = slot->size;
         } else {
-            buf = compBuf;
+            if(size < 24 || bwSetPos(fp, o->offset[i])) goto error;
+            buf = realloc(raw, size);
+            if(!buf) goto error;
+            raw = buf;
+            if(bwRead(buf, size, 1, fp) != 1) goto error;
         }
-
-        //TODO: ensure that tmp is large enough!
         bwFillDataHdr(&hdr, buf);
+        if(hdr.type < 1 || hdr.type > 3) goto error;
+        if(hdr.nItems > (size - 24) / (4 * (4 - hdr.type))) goto error;
 
         p = ((uint32_t*) buf);
         p += 6;
         if(hdr.tid != tid) continue;
 
+        if(dense && hdr.type == 3 && hdr.span == 1 && hdr.step == 1) {
+            uint32_t lo = hdr.start > ostart ? hdr.start : ostart;
+            uint64_t stop = (uint64_t)hdr.start + hdr.nItems;
+            uint32_t hi = stop < oend ? (uint32_t)stop : oend;
+            if(lo < hi) memcpy(output->value + (lo - ostart), p + (lo - hdr.start),
+                               (hi - lo) * sizeof(float));
+            continue;
+        }
+
         if(hdr.type == 3) start = hdr.start - hdr.step;
 
-        //FIXME: We should ensure that sz is large enough to hold nItems of the given type
         for(j=0; j<hdr.nItems; j++) {
             switch(hdr.type) {
             case 1:
@@ -466,21 +528,27 @@ bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOver
             }
 
             if(end <= ostart || start >= oend) continue;
-            //Push the overlap
-            if(!pushIntervals(output, start, end, value)) goto error;
+            if(dense) {
+                uint32_t lo = start > ostart ? start : ostart;
+                uint32_t hi = end < oend ? end : oend;
+                for(uint32_t k = lo; k < hi; k++) output->value[k - ostart] = value;
+            } else if(!pushIntervals(output, start, end, value)) goto error;
         }
     }
 
-    if(compressed && buf) free(buf);
-    if(compBuf) free(compBuf);
+    free(raw);
     return output;
 
 error:
     fprintf(stderr, "[bwGetOverlappingIntervalsCore] Got an error\n");
+    if(dest && output) output->value = NULL;
     if(output) bwDestroyOverlappingIntervals(output);
-    if(compressed && buf) free(buf);
-    if(compBuf) free(compBuf);
+    free(raw);
     return NULL;
+}
+
+bwOverlappingIntervals_t *bwGetOverlappingIntervalsCore(bigWigFile_t *fp, bwOverlapBlock_t *o, uint32_t tid, uint32_t ostart, uint32_t oend) {
+    return readOverlaps(fp, o, tid, ostart, oend, 0, NULL);
 }
 
 bbOverlappingEntries_t *bbGetOverlappingEntriesCore(bigWigFile_t *fp, bwOverlapBlock_t *o, uint32_t tid, uint32_t ostart, uint32_t oend, int withString) {
@@ -558,15 +626,28 @@ error:
 }
 
 //Returns NULL on error OR no intervals, which is a bad design...
-bwOverlappingIntervals_t *bwGetOverlappingIntervals(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end) {
+static bwOverlappingIntervals_t *readRegion(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end, int dense, float *dest) {
     bwOverlappingIntervals_t *output;
     uint32_t tid = bwGetTid(fp, chrom);
     if(tid == (uint32_t) -1) return NULL;
     bwOverlapBlock_t *blocks = bwGetOverlappingBlocks(fp, chrom, start, end);
     if(!blocks) return NULL;
-    output = bwGetOverlappingIntervalsCore(fp, blocks, tid, start, end);
+    output = readOverlaps(fp, blocks, tid, start, end, dense, dest);
     destroyBWOverlapBlock(blocks);
     return output;
+}
+
+bwOverlappingIntervals_t *bwGetOverlappingIntervals(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end) {
+    return readRegion(fp, chrom, start, end, 0, NULL);
+}
+
+// NumPy owns the destination and keeps it valid after eviction or bwClose.
+int bwGetValuesInto(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end, float *dest) {
+    bwOverlappingIntervals_t *out = readRegion(fp, chrom, start, end, 1, dest);
+    if(!out) return -1;
+    out->value = NULL;
+    bwDestroyOverlappingIntervals(out);
+    return 0;
 }
 
 //Like above, but for bigBed files
@@ -709,6 +790,7 @@ error:
 //If includeNA is not 0 then ->start is also NULL, since it's implied
 //Note that bwDestroyOverlappingIntervals() will work in either case
 bwOverlappingIntervals_t *bwGetValues(bigWigFile_t *fp, const char *chrom, uint32_t start, uint32_t end, int includeNA) {
+    if(includeNA) return readRegion(fp, chrom, start, end, 1, NULL);
     uint32_t i, j, n;
     bwOverlappingIntervals_t *output = NULL;
     bwOverlappingIntervals_t *intermediate = bwGetOverlappingIntervals(fp, chrom, start, end);
@@ -716,18 +798,7 @@ bwOverlappingIntervals_t *bwGetValues(bigWigFile_t *fp, const char *chrom, uint3
 
     output = calloc(1, sizeof(bwOverlappingIntervals_t));
     if(!output) goto error;
-    if(includeNA) {
-        output->l = end-start;
-        output->value = malloc(output->l*sizeof(float));
-        if(!output->value) goto error;
-        for(i=0; i<output->l; i++) output->value[i] = NAN;
-        for(i=0; i<intermediate->l; i++) {
-            for(j=intermediate->start[i]; j<intermediate->end[i]; j++) {
-                if(j < start || j >= end) continue;
-                output->value[j-start] = intermediate->value[i];
-            }
-        }
-    } else {
+    {
         n = 0;
         for(i=0; i<intermediate->l; i++) {
             if(intermediate->start[i] < start) intermediate->start[i] = start;
